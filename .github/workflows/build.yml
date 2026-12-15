@@ -1,7 +1,8 @@
 name: Build patched image
 
-# 跟随上游 jxxghp/MoviePilot@v2：每天检查上游是否有新提交，有则叠加站点认证解锁补丁
-# 并构建镜像推送到 Docker Hub。手动触发(workflow_dispatch)会强制构建。
+# 跟随上游 jxxghp/MoviePilot@v2：每天检查上游是否有新提交，有则叠加站点认证解锁补丁，
+# 构建镜像并导出为 tar.gz 发布到本仓库的 GitHub Releases（不再推送 Docker Hub）。
+# 手动触发(workflow_dispatch)默认强制构建。
 on:
   workflow_dispatch:
     inputs:
@@ -27,13 +28,14 @@ env:
   UPSTREAM_REPO: jxxghp/MoviePilot
   UPSTREAM_REF: v2
 
+# 创建 Release / Tag 需要写权限（不再需要 Docker Hub 的 secrets）
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    name: Sync upstream & build
+    name: Sync upstream, build & release
     steps:
       - name: Checkout overlay (this repo)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -44,11 +46,15 @@ jobs:
         id: up
         run: |
           sha=$(git ls-remote "https://github.com/${UPSTREAM_REPO}" "refs/heads/${UPSTREAM_REF}" | cut -f1)
+          if [ -z "$sha" ]; then
+            echo "::error::无法解析上游 ${UPSTREAM_REPO}@${UPSTREAM_REF} 的提交 SHA"
+            exit 1
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "short=${sha:0:7}" >> "$GITHUB_OUTPUT"
           echo "上游 ${UPSTREAM_REPO}@${UPSTREAM_REF} = $sha"
 
-      # 用 cache 记录上次成功构建的上游 SHA：命中说明上游未变更 -> 跳过构建
+      # 用 cache 记录上次成功发布的上游 SHA：命中说明上游未变更 -> 跳过构建
       - name: Check already-built marker
         id: cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -59,10 +65,10 @@ jobs:
       - name: Decide whether to build
         id: decide
         run: |
-          force="${{ github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}"
+          force="${{ (github.event_name == 'workflow_dispatch' && inputs.force) || github.event_name == 'push' }}"
           if [ "${{ steps.cache.outputs.cache-hit }}" = "true" ] && [ "$force" != "true" ]; then
             echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "上游未变更（${{ steps.up.outputs.short }} 已构建过），跳过。"
+            echo "上游未变更（${{ steps.up.outputs.short }} 已发布过），跳过。"
           else
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
@@ -81,6 +87,10 @@ jobs:
         id: ver
         run: |
           v=$(sed -ne "s/^APP_VERSION\s*=\s*'\(.*\)'/\1/p" upstream/version.py)
+          if [ -z "$v" ]; then
+            echo "::error::未能从 upstream/version.py 读取 APP_VERSION"
+            exit 1
+          fi
           echo "app_version=${v}" >> "$GITHUB_OUTPUT"
           echo "上游版本: ${v}"
 
@@ -88,48 +98,98 @@ jobs:
         if: steps.decide.outputs.build == 'true'
         run: bash scripts/apply_patch.sh upstream
 
-      - name: Docker meta
-        if: steps.decide.outputs.build == 'true'
-        id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
-        with:
-          images: ${{ secrets.DOCKER_USERNAME }}/moviepilot
-          tags: |
-            type=raw,value=latest
-            type=raw,value=${{ steps.ver.outputs.app_version }}
-            type=raw,value=${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}
-
-      - name: Set up QEMU
-        if: steps.decide.outputs.build == 'true'
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
-
       - name: Set up Buildx
         if: steps.decide.outputs.build == 'true'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Login to Docker Hub
-        if: steps.decide.outputs.build == 'true'
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-
-      - name: Build & push
+      # 只构建并载入本地 Docker，不推送任何镜像仓库。
+      # 默认仅 amd64（多数自托管为 x86），原生构建无需 QEMU。
+      - name: Build image (no push)
         if: steps.decide.outputs.build == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: upstream
           file: upstream/docker/Dockerfile
-          # 默认仅 amd64（多数自托管为 x86）。如需 arm64，取消下行注释（QEMU 模拟，构建会显著变慢）。
           platforms: linux/amd64
-          # platforms: linux/amd64,linux/arm64/v8
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          push: false
+          load: true
+          tags: |
+            moviepilot:latest
+            moviepilot:${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}
           cache-from: type=gha,scope=mp-patched
           cache-to: type=gha,scope=mp-patched,mode=max
 
-      # 仅在构建成功后写入已构建标记，避免失败后误标记为已构建
+      # 导出镜像为 tar.gz 作为 Release 资产，并生成 SHA256 校验文件。
+      # GitHub Release 单个资产上限 2 GiB，超过 1900 MiB 自动分卷（.part00、.part01……）。
+      - name: Export image tarball
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          # 释放构建缓存占用的磁盘，给镜像导出留空间（缓存已写入 GHA cache）
+          docker builder prune -af >/dev/null || true
+          mkdir -p dist
+          asset="moviepilot-${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}-linux-amd64.tar.gz"
+          docker save \
+            "moviepilot:latest" \
+            "moviepilot:${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}" \
+            | gzip > "dist/${asset}"
+          (cd dist && sha256sum "${asset}" > "${asset}.sha256")
+          size=$(stat -c%s "dist/${asset}")
+          echo "镜像包大小: ${size} 字节"
+          if [ "${size}" -gt 1992294400 ]; then
+            echo "超过 1900 MiB，分卷上传"
+            split -b 1900M -d -a 2 "dist/${asset}" "dist/${asset}.part"
+            rm "dist/${asset}"
+          fi
+          ls -lh dist
+
+      - name: Publish to GitHub Releases
+        if: steps.decide.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}"
+          asset="moviepilot-${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}-linux-amd64.tar.gz"
+          cat > release-notes.md <<'EOF'
+          跟随上游自动构建的 MoviePilot 补丁镜像（站点认证解锁补丁）。
+
+          - 上游：jxxghp/MoviePilot@v2（${{ steps.up.outputs.sha }}）
+          - 应用版本：${{ steps.ver.outputs.app_version }}
+          - 平台：linux/amd64
+          - 镜像标签：`moviepilot:latest`、`moviepilot:${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}`
+
+          ## 使用方法
+
+          下载下面的 tar.gz 后导入本地 Docker：
+
+          ```bash
+          gunzip -c moviepilot-${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}-linux-amd64.tar.gz | docker load
+          ```
+
+          如果资产是 `.part00`、`.part01` 等分卷，先全部下载并合并、校验，再导入：
+
+          ```bash
+          cat moviepilot-${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}-linux-amd64.tar.gz.part* \
+            > moviepilot-${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}-linux-amd64.tar.gz
+          sha256sum -c moviepilot-${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}-linux-amd64.tar.gz.sha256
+          gunzip -c moviepilot-${{ steps.ver.outputs.app_version }}-${{ steps.up.outputs.short }}-linux-amd64.tar.gz | docker load
+          ```
+          EOF
+          title="MoviePilot ${{ steps.ver.outputs.app_version }} (${{ steps.up.outputs.short }}) patched"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} 已存在，覆盖资产并更新说明"
+            gh release upload "${tag}" dist/* --clobber
+            gh release edit "${tag}" --title "${title}" --notes-file release-notes.md
+          else
+            gh release create "${tag}" dist/* \
+              --title "${title}" \
+              --notes-file release-notes.md \
+              --target "${GITHUB_SHA}"
+          fi
+          echo "已发布: ${tag}（资产 ${asset}）"
+
+      # 仅在发布成功后写入已构建标记，避免失败后误标记为已构建
       - name: Write built marker
         if: steps.decide.outputs.build == 'true'
         run: echo "${{ steps.up.outputs.sha }}" > .last-built-sha
