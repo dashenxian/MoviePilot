@@ -3,10 +3,16 @@
 #
 # 用法: scripts/apply_patch.sh [上游检出根目录]   (默认当前目录)
 #
-# 做两件事，均幂等：
+# 做三件事，均幂等：
 #   1) 复制自愈补丁模块 _sites_unlock.py 到 app/helper/
 #   2) 确保 app/helper/__init__.py 在包导入时调用 _sites_unlock.install()
 #      （保留上游 __init__.py 原有内容，仅在缺失时追加我们的调用）
+#   3) 给上游 docker/Dockerfile 的系统包清单补上 libatomic1：
+#      Playwright 1.65+ 内置 Node.js 26，运行需要 libatomic.so.1，
+#      而上游基于 python:*-slim 的镜像默认没有它，导致构建时
+#      `playwright install-deps chromium` 以 exit code 127 失败
+#      （驱动进程起不来，还没机会自己安装系统依赖）。
+#      prepare_package 同时是 final 阶段的基础，运行时也需要这个库。
 set -euo pipefail
 
 ROOT="${1:-.}"
@@ -37,6 +43,25 @@ PY
   echo "apply_patch: __init__.py 已挂载补丁调用"
 else
   echo "apply_patch: __init__.py 已包含补丁调用，跳过"
+fi
+
+# 3) 给上游 Dockerfile 的 apt 安装清单补 libatomic1（锚点：libjemalloc2 一行）
+DOCKERFILE="$ROOT/docker/Dockerfile"
+if [ ! -f "$DOCKERFILE" ]; then
+  echo "ERROR: $DOCKERFILE 不存在——无法补 libatomic1" >&2
+  exit 1
+fi
+if grep -q 'libatomic1' "$DOCKERFILE"; then
+  echo "apply_patch: Dockerfile 已包含 libatomic1，跳过"
+else
+  sed -i '/^[[:space:]]*libjemalloc2[[:space:]]*\\$/a\    libatomic1 \\' "$DOCKERFILE"
+  if grep -q 'libatomic1' "$DOCKERFILE"; then
+    echo "apply_patch: Dockerfile 已补上 libatomic1"
+  else
+    echo "ERROR: 未能在 Dockerfile 中找到 libjemalloc2 锚点行，libatomic1 未补上" >&2
+    echo "       上游 Dockerfile 结构可能已变化，请人工检查 $DOCKERFILE" >&2
+    exit 1
+  fi
 fi
 
 echo "apply_patch: 补丁已应用到 $ROOT"

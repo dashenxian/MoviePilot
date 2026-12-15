@@ -87,6 +87,7 @@ jobs:
         id: ver
         run: |
           v=$(sed -ne "s/^APP_VERSION\s*=\s*'\(.*\)'/\1/p" upstream/version.py)
+          v="${v#v}"
           if [ -z "$v" ]; then
             echo "::error::未能从 upstream/version.py 读取 APP_VERSION"
             exit 1
